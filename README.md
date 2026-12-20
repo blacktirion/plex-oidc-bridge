@@ -5,6 +5,9 @@ A lightweight OIDC (OpenID Connect) Provider that uses Plex for authentication. 
 > [!IMPORTANT]
 > **New in this version — `CLIENT_IP_HEADER` (action may be required).** When `TRUST_PROXY_HEADERS=true`, the per-IP rate limiter now reads the client IP from a configurable header instead of a Cloudflare-specific one. It defaults to the rightmost `X-Forwarded-For` entry, which suits most reverse proxies (nginx, Traefik, Pangolin). **If you front this with Cloudflare, set `CLIENT_IP_HEADER=CF-Connecting-IP`.** Pointing it at a header your proxy does not overwrite lets clients spoof their IP and bypass rate limiting — see [Configuration Parameters](#configuration-parameters).
 
+> [!WARNING]
+> **By default, any Plex account can log in.** The bridge proves who a user is, not that they use your server. To limit logins to people who can reach your Plex server, set `PLEX_SERVER_ID` — see [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server).
+
 ## IMPORTANT DISCLAIMERS
 1. This project is not affiliated with Plex, Inc. or Cloudflare, Inc. in any way. Use at your own risk. This software is provided "as is", without warranty of any kind.
 2. This software is an **AUTHENTICATION** provider only. It does not provide authorization or user management features. You are responsible for configuring your identity platform to manage access control. This software is an easy way to capture Plex identities and use them in your existing OIDC flows. If you are unsure of the differences between authentication and authorization, please research those topics before using this software.
@@ -57,6 +60,7 @@ docker run -d \
   -e PUBLIC_URL="https://auth.example.com" \
   -e ALLOWED_REDIRECT_URIS="https://example.com/callback,https://another.com/redirect" \
   -e TRUST_PROXY_HEADERS="true" \
+  -e PLEX_SERVER_ID="your-server-machine-identifier" \
   -v ./config:/app/config \
   --name plex-bridge \
   plex-oidc-bridge
@@ -77,6 +81,7 @@ services:
       - PORT=8080
       - ALLOWED_REDIRECT_URIS=https://example.com/callback,https://another.com/redirect
       - TRUST_PROXY_HEADERS=true
+      - PLEX_SERVER_ID=your-server-machine-identifier
     restart: unless-stopped
 ```
 
@@ -115,11 +120,26 @@ Your OIDC endpoints are:
 | `ALLOWED_REDIRECT_URIS` | Env (Required) | *(none)* | Comma-separated whitelist of allowed `redirect_uri` values (must be `https`). If not set, authorization requests are rejected. |
 | `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, Traefik, Pangolin, etc.). When enabled, rate limiting derives the client IP from the `CLIENT_IP_HEADER` instead of the direct connection IP. Only enable this behind a proxy that overwrites that header, or clients can spoof their IP. |
 | `CLIENT_IP_HEADER` | Env (Optional) | `X-Forwarded-For` | Header the trusted proxy sets to the real client IP (only used when `TRUST_PROXY_HEADERS=true`). Pick the one **your** proxy controls and overwrites on every request: `CF-Connecting-IP` for Cloudflare, `X-Real-IP` or the default `X-Forwarded-For` for nginx/Traefik/Pangolin. For `X-Forwarded-For` the **rightmost** entry (nearest hop) is used; other headers are taken as-is. If you name a header your proxy does not set, a client can forge it and evade the rate limiter. |
+| `PLEX_SERVER_ID` | Env (Optional, recommended) | *(none)* | Comma-separated list of Plex server machine identifiers. When set, a user may only log in if they own **or** have been shared access to at least one of these servers; everyone else gets `403`. When unset, any Plex account can log in. See [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server). |
 | `SESSION_TTL_MINUTES` | Env (Optional) | `10` | TTL for Plex/OIDC session (PIN) state before it expires. |
 | `AUTH_CODE_TTL_MINUTES` | Env (Optional) | `10` | TTL for issued authorization codes before they expire. |
 | `OIDC_CLIENT_ID` | Env (Optional) | Generated | If set, forces the specific Client ID. If not set, one is generated and saved to `/app/config/clients.json`. |
 | `OIDC_CLIENT_SECRET` | Env (Optional) | Generated | If set, forces the specific Client Secret. |
 | `PUID` / `PGID` | Env (Optional) | `1000` / `1000` | User and group the bridge runs as inside the container. On start, the entrypoint gives this user ownership of `/app/config`, then drops root privileges. Set these to match the owner you want for the mounted config folder (e.g. your Synology user). |
+
+### Restricting logins to your Plex server
+Set `PLEX_SERVER_ID` to your server's machine identifier. To allow users of several servers, separate the IDs with commas:
+
+```yaml
+environment:
+  - PLEX_SERVER_ID=a1b2c3d4e5f6g7h8i9j0abcdef1234567890abcd,0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e
+```
+
+After a user signs in to Plex, the bridge uses that user's own token to ask plex.tv which servers they can reach (`/api/v2/resources`). It issues a login only if one of those servers is in your list, whether the user owns it or it was shared with them. No admin token is needed. If you remove someone's share in Plex, their next login is refused. Sessions your identity platform already issued stay valid until they expire.
+
+If plex.tv cannot be reached during this check, the login fails rather than letting the user through.
+
+**Finding your server's machine identifier:** open `http://<your-server-ip>:32400/identity` from your network and copy the `machineIdentifier` value. You can also open your server in Plex Web: the ID is the long hex string after `/server/` in the address bar.
 
 ### Persistence
 The bridge stores generated keys and configuration in `/app/config`. You should mount this volume to persist your RSA signing keys and Client credentials.
