@@ -3,10 +3,10 @@
 A lightweight OIDC (OpenID Connect) Provider that uses Plex for authentication. Designed to bridge Plex users into identity flows like **Cloudflare Access**, **Pangolin**, **Tailscale**, or any other OIDC-compatible client.
 
 > [!IMPORTANT]
-> **New in this version — `CLIENT_IP_HEADER` (action may be required).** When `TRUST_PROXY_HEADERS=true`, the per-IP rate limiter now reads the client IP from a configurable header instead of a Cloudflare-specific one. It defaults to the rightmost `X-Forwarded-For` entry, which suits most reverse proxies (nginx, Traefik, Pangolin). **If you front this with Cloudflare, set `CLIENT_IP_HEADER=CF-Connecting-IP`.** Pointing it at a header your proxy does not overwrite lets clients spoof their IP and bypass rate limiting — see [Configuration Parameters](#configuration-parameters).
-
-> [!WARNING]
-> **By default, any Plex account can log in.** The bridge proves who a user is, not that they use your server. To limit logins to people who can reach your Plex server, set `PLEX_SERVER_ID` — see [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server).
+> **New in this version**
+>
+> - **`PLEX_SERVER_ID`: limit logins to users of your Plex server (recommended).** By default, any Plex account can log in: the bridge proves who a user is, not that they use your server. Set `PLEX_SERVER_ID` to your server's machine identifier, or a comma-separated list of several, and only users who own or have shared access to one of those servers can log in. Everyone else gets `403`. Leaving it unset keeps the old behaviour, so existing setups keep working after an update. See [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server) and [Finding your Plex server ID](docs/finding-plex-server-id.md).
+> - **`CLIENT_IP_HEADER` (action may be required).** When `TRUST_PROXY_HEADERS=true`, the per-IP rate limiter now reads the client IP from a configurable header instead of a Cloudflare-specific one. It defaults to the rightmost `X-Forwarded-For` entry, which suits most reverse proxies (nginx, Traefik, Pangolin). **If you front this with Cloudflare, set `CLIENT_IP_HEADER=CF-Connecting-IP`.** Pointing it at a header your proxy does not overwrite lets clients spoof their IP and bypass rate limiting. See [Configuration Parameters](#configuration-parameters).
 
 ## IMPORTANT DISCLAIMERS
 1. This project is not affiliated with Plex, Inc. or Cloudflare, Inc. in any way. Use at your own risk. This software is provided "as is", without warranty of any kind.
