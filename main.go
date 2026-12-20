@@ -423,16 +423,26 @@ func allowRequest(endpoint string, r *http.Request) bool {
 
 func clientIP(r *http.Request) string {
 	if trustProxyHeaders {
+		// Cloudflare sets CF-Connecting-IP to the real client and overwrites
+		// any client-supplied value, so prefer it when present.
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
+			return cf
+		}
+		// Otherwise use the RIGHTMOST X-Forwarded-For entry: the trusted proxy
+		// appends the address it saw, so the last value is the nearest hop the
+		// proxy vouches for. A client can only prepend values on the left, so
+		// reading the leftmost entry would let an attacker spoof their IP and
+		// bypass the per-IP rate limiter.
 		xff := r.Header.Get("X-Forwarded-For")
 		if xff != "" {
 			parts := strings.Split(xff, ",")
-			if len(parts) > 0 {
-				candidate := strings.TrimSpace(parts[0])
-				if net.ParseIP(candidate) != nil {
-					return candidate
-				}
+			candidate := strings.TrimSpace(parts[len(parts)-1])
+			if net.ParseIP(candidate) != nil {
+				return candidate
 			}
 		}
+		// X-Real-IP is set by the proxy (e.g. nginx) and overwrites any client
+		// value, so it is trustworthy when a single proxy is in front.
 		realIP := strings.TrimSpace(r.Header.Get("X-Real-IP"))
 		if realIP != "" && net.ParseIP(realIP) != nil {
 			return realIP
@@ -730,6 +740,12 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleUserInfo(w http.ResponseWriter, r *http.Request) {
+	// Rate limit: each request triggers an RSA signature verification, so cap
+	// unauthenticated callers to avoid cheap CPU-exhaustion.
+	if !allowRequest("/userinfo", r) {
+		http.Error(w, "Too many requests", http.StatusTooManyRequests)
+		return
+	}
 	// Parse Bearer token
 	authHeader := r.Header.Get("Authorization")
 	parts := strings.Split(authHeader, " ")

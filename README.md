@@ -110,7 +110,7 @@ Your OIDC endpoints are:
 | `PORT` | Env (Optional) | `8080` | The internal port the bridge listens on. |
 | `ENABLE_TEST_ENDPOINTS` | Env (Optional) | `false` | Set to `"true"` to enable the `/test` debugging endpoints. |
 | `ALLOWED_REDIRECT_URIS` | Env (Required) | *(none)* | Comma-separated whitelist of allowed `redirect_uri` values (must be `https`). If not set, authorization requests are rejected. |
-| `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, etc.). When enabled, rate limiting uses `X-Forwarded-For` and `X-Real-IP` headers instead of direct connection IP. |
+| `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, etc.). When enabled, rate limiting derives the client IP from `CF-Connecting-IP`, the rightmost `X-Forwarded-For` entry, or `X-Real-IP` (in that order) instead of the direct connection IP. Only enable this behind a proxy that sets these headers, or clients can spoof their IP. |
 | `SESSION_TTL_MINUTES` | Env (Optional) | `10` | TTL for Plex/OIDC session (PIN) state before it expires. |
 | `AUTH_CODE_TTL_MINUTES` | Env (Optional) | `10` | TTL for issued authorization codes before they expire. |
 | `OIDC_CLIENT_ID` | Env (Optional) | Generated | If set, forces the specific Client ID. If not set, one is generated and saved to `/app/config/clients.json`. |
