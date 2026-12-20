@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/subtle"
@@ -27,8 +28,16 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// plexAPIBaseURL is the plex.tv API root. A var only so tests can point it at
+// a fake server; it is never read from configuration.
+var plexAPIBaseURL = "https://plex.tv/api/v2"
+
+// plexCallbackBudget bounds all plex.tv calls made while handling /callback,
+// kept below the server's 15s WriteTimeout so a slow plex.tv cannot cut the
+// response off mid-write.
+const plexCallbackBudget = 12 * time.Second
+
 const (
-	plexAPIBaseURL = "https://plex.tv/api/v2"
 	productName    = "PlexOIDCBridge"
 	productVersion = "0.0.1"
 	clientID       = "plex-oidc-bridge-docker"
@@ -59,6 +68,9 @@ var (
 	rateLimiters      = make(map[string]*rateLimiter)
 	trustProxyHeaders bool
 	clientIPHeader    string
+	// allowedServerIDs holds the Plex server machine identifiers a user must
+	// have access to (owned or shared). Empty means any Plex account may log in.
+	allowedServerIDs map[string]bool
 )
 
 type OIDCSession struct {
@@ -148,7 +160,14 @@ func main() {
 		log.Printf("TRUST_PROXY_HEADERS enabled: deriving client IP from the %q header", clientIPHeader)
 	}
 
-	// 5. Start cleanup ticker for expired sessions/codes
+	// 5. Optional restriction to users with access to specific Plex servers
+	// Never fatal: existing deployments without PLEX_SERVER_ID must keep
+	// starting after an image update.
+	var serverIDMsg string
+	allowedServerIDs, serverIDMsg = loadServerIDs(os.Getenv("PLEX_SERVER_ID"))
+	log.Println(serverIDMsg)
+
+	// 6. Start cleanup ticker for expired sessions/codes
 	go startCleanupTicker()
 
 	http.HandleFunc("/.well-known/openid-configuration", handleDiscovery)
@@ -875,10 +894,14 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// All plex.tv calls below share one deadline (see plexCallbackBudget).
+	ctx, cancel := context.WithTimeout(r.Context(), plexCallbackBudget)
+	defer cancel()
+
 	// 3. Check Plex PIN
 	client := &http.Client{Timeout: 10 * time.Second}
 	// Host is the constant plex.tv API; the PIN ID is the integer Plex returned in /authorize.
-	req, err := http.NewRequest("GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
 	if err != nil {
 		http.Error(w, "Failed", http.StatusInternalServerError)
 		return
@@ -912,13 +935,31 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Get User Details
-	user, err := getUserDetails(pin.AuthToken)
+	user, err := getUserDetails(ctx, pin.AuthToken)
 	if err != nil {
 		http.Error(w, "Failed to get user", http.StatusInternalServerError)
 		return
 	}
 
-	// 5. Generate Internal Auth Code
+	// 5. Optionally require access to one of the configured Plex servers
+	if len(allowedServerIDs) > 0 {
+		hasAccess, err := userHasServerAccess(ctx, pin.AuthToken)
+		if err != nil {
+			log.Printf("Server access check failed for user %s: %v", sanitizeForLog(user.Username, 64), err)
+			http.Error(w, "Failed to verify Plex server access", http.StatusBadGateway)
+			return
+		}
+		if !hasAccess {
+			log.Printf("Login denied: user %s has no access to a configured Plex server", sanitizeForLog(user.Username, 64))
+			sessionMutex.Lock()
+			delete(oidcSessions, sid)
+			sessionMutex.Unlock()
+			http.Error(w, "User does not have access to this Plex server", http.StatusForbidden)
+			return
+		}
+	}
+
+	// 6. Generate Internal Auth Code
 	authCode := generateRandomString(32)
 	sessionMutex.Lock()
 	if len(authCodes) >= maxAuthCodes {
@@ -939,7 +980,7 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	delete(oidcSessions, sid)
 	sessionMutex.Unlock()
 
-	// 6. Redirect back to Cloudflare. RedirectURI was checked against the
+	// 7. Redirect back to the relying party. RedirectURI was checked against the
 	// ALLOWED_REDIRECT_URIS allowlist in /authorize; check again before redirecting.
 	if !isRedirectAllowed(oidcSession.RedirectURI) {
 		http.Error(w, "Unregistered redirect_uri", http.StatusBadRequest)
@@ -970,9 +1011,9 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, cbURL.String(), http.StatusFound)
 }
 
-func getUserDetails(token string) (*UserResponse, error) {
+func getUserDetails(ctx context.Context, token string) (*UserResponse, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", plexAPIBaseURL+"/user", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/user", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1000,6 +1041,100 @@ func getUserDetails(token string) (*UserResponse, error) {
 	}
 
 	return &userResp, nil
+}
+
+// parseServerIDs splits a comma-separated list of Plex server machine
+// identifiers into a lookup set. Identifiers are compared case-insensitively.
+func parseServerIDs(val string) map[string]bool {
+	ids := make(map[string]bool)
+	for _, part := range strings.Split(val, ",") {
+		id := strings.ToLower(normalizeInputString(part))
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+// loadServerIDs parses PLEX_SERVER_ID and returns the startup log line that
+// describes the result. A value that holds no IDs (unset, empty, " " or ",")
+// leaves the check off. It does not stop startup, so deployments without the
+// variable keep working, but a value that was set yet unusable gets its own
+// warning so the operator does not assume logins are restricted.
+func loadServerIDs(raw string) (map[string]bool, string) {
+	ids := parseServerIDs(raw)
+	switch {
+	case len(ids) > 0:
+		return ids, fmt.Sprintf("PLEX_SERVER_ID set: only users with access to %d configured Plex server(s) may log in", len(ids))
+	case strings.TrimSpace(raw) != "":
+		return ids, fmt.Sprintf("WARNING: PLEX_SERVER_ID is set to %q but contains no server IDs, so the check is OFF and ANY Plex account can log in. Set it to your server's machine identifier.", raw)
+	default:
+		return ids, "WARNING: PLEX_SERVER_ID is not set: ANY Plex account can log in. Set it to restrict logins to users of your server."
+	}
+}
+
+// plexResource is the subset of a plex.tv /resources entry we need.
+type plexResource struct {
+	ClientIdentifier string `json:"clientIdentifier"`
+	Provides         string `json:"provides"`
+}
+
+// maxResourcesBody caps the /resources response we will read.
+const maxResourcesBody = 5 << 20
+
+// userHasServerAccess reports whether the user behind token can reach any
+// server listed in PLEX_SERVER_ID. plex.tv only returns servers the user owns
+// or that have been shared with them, so a match means access was granted.
+func userHasServerAccess(ctx context.Context, token string) (bool, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/resources", nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Plex-Product", productName)
+	req.Header.Set("X-Plex-Version", productVersion)
+	req.Header.Set("X-Plex-Client-Identifier", clientID)
+	req.Header.Set("X-Plex-Token", token)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, resp.Body)
+		return false, fmt.Errorf("resources API returned %d", resp.StatusCode)
+	}
+
+	var resources []plexResource
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResourcesBody)).Decode(&resources); err != nil {
+		return false, err
+	}
+	return matchesAllowedServer(resources, allowedServerIDs), nil
+}
+
+// matchesAllowedServer reports whether any server resource is in allowed.
+func matchesAllowedServer(resources []plexResource, allowed map[string]bool) bool {
+	for _, res := range resources {
+		if !providesServer(res.Provides) {
+			continue
+		}
+		if allowed[strings.ToLower(strings.TrimSpace(res.ClientIdentifier))] {
+			return true
+		}
+	}
+	return false
+}
+
+func providesServer(provides string) bool {
+	for _, p := range strings.Split(provides, ",") {
+		if strings.TrimSpace(p) == "server" {
+			return true
+		}
+	}
+	return false
 }
 
 func getBaseURL(r *http.Request) string {
