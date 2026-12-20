@@ -2,7 +2,7 @@
 # Use a multi-stage build to keep the image small.
 
 # Stage 1: Build
-FROM golang:1.25.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /app
 
@@ -13,12 +13,11 @@ RUN go mod download
 # Copy source code
 COPY *.go ./
 
-# Tidy and build
-RUN go mod tidy
-RUN CGO_ENABLED=0 GOOS=linux go build -o plex-oidc-bridge .
+# Build (go.mod/go.sum are authoritative; no `go mod tidy` at build time)
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o plex-oidc-bridge .
 
 # Stage 2: Runtime
-FROM alpine:latest
+FROM alpine:3.25.1
 
 WORKDIR /app
 
