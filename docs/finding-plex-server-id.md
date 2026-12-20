@@ -44,4 +44,4 @@ grep -o 'ProcessedMachineIdentifier="[^"]*"' "/path/to/Preferences.xml"
 Collect the ID of each server whose users should be allowed in, then join them with commas, without spaces: `PLEX_SERVER_ID=<id-1>,<id-2>`. Someone who has access to any one of these servers can log in.
 
 ## Check that it took effect
-On startup the bridge logs `PLEX_SERVER_ID set: only users with access to N configured Plex server(s) may log in`. If instead you see the warning that **any** Plex account can log in, the variable is not reaching the container.
+On startup the bridge logs `PLEX_SERVER_ID set: only users with access to N configured Plex server(s) may log in`. If instead you see a warning that **any** Plex account can log in, the check is off. Either the variable is not reaching the container, or its value contains no IDs (for example, it is blank). The bridge still starts in that case, so check the log after changing it.

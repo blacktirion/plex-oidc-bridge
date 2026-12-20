@@ -139,6 +139,9 @@ After a user signs in to Plex, the bridge uses that user's own token to ask plex
 
 If plex.tv cannot be reached during this check, the login fails rather than letting the user through.
 
+> [!NOTE]
+> **Known limitation:** a server ID is an identifier, not a secret. It appears in Plex Web URLs and on the server's `/identity` page. The bridge trusts plex.tv's list of servers a user can reach, and it cannot tell your real server from one that presents the same ID. It is unconfirmed whether plex.tv would let another account register a server with your ID. Treat `PLEX_SERVER_ID` as a strong filter against random Plex accounts, not as cryptographic proof of server membership. For sensitive apps, keep an allowlist of users or groups in your identity platform as well.
+
 **Finding your server ID:** open `http://<your-server-ip>:32400/identity` and copy the `machineIdentifier` value. For other methods (Plex Web, `Preferences.xml`) and for checking that the setting took effect, see [Finding your Plex server ID](docs/finding-plex-server-id.md).
 
 ### Persistence

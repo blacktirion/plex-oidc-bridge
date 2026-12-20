@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/subtle"
@@ -27,8 +28,16 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// plexAPIBaseURL is the plex.tv API root. A var only so tests can point it at
+// a fake server; it is never read from configuration.
+var plexAPIBaseURL = "https://plex.tv/api/v2"
+
+// plexCallbackBudget bounds all plex.tv calls made while handling /callback,
+// kept below the server's 15s WriteTimeout so a slow plex.tv cannot cut the
+// response off mid-write.
+const plexCallbackBudget = 12 * time.Second
+
 const (
-	plexAPIBaseURL = "https://plex.tv/api/v2"
 	productName    = "PlexOIDCBridge"
 	productVersion = "0.0.1"
 	clientID       = "plex-oidc-bridge-docker"
@@ -152,12 +161,11 @@ func main() {
 	}
 
 	// 5. Optional restriction to users with access to specific Plex servers
-	allowedServerIDs = parseServerIDs(os.Getenv("PLEX_SERVER_ID"))
-	if len(allowedServerIDs) > 0 {
-		log.Printf("PLEX_SERVER_ID set: only users with access to %d configured Plex server(s) may log in", len(allowedServerIDs))
-	} else {
-		log.Println("WARNING: PLEX_SERVER_ID is not set: ANY Plex account can log in. Set it to restrict logins to users of your server.")
-	}
+	// Never fatal: existing deployments without PLEX_SERVER_ID must keep
+	// starting after an image update.
+	var serverIDMsg string
+	allowedServerIDs, serverIDMsg = loadServerIDs(os.Getenv("PLEX_SERVER_ID"))
+	log.Println(serverIDMsg)
 
 	// 6. Start cleanup ticker for expired sessions/codes
 	go startCleanupTicker()
@@ -886,10 +894,14 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// All plex.tv calls below share one deadline (see plexCallbackBudget).
+	ctx, cancel := context.WithTimeout(r.Context(), plexCallbackBudget)
+	defer cancel()
+
 	// 3. Check Plex PIN
 	client := &http.Client{Timeout: 10 * time.Second}
 	// Host is the constant plex.tv API; the PIN ID is the integer Plex returned in /authorize.
-	req, err := http.NewRequest("GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
 	if err != nil {
 		http.Error(w, "Failed", http.StatusInternalServerError)
 		return
@@ -923,7 +935,7 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Get User Details
-	user, err := getUserDetails(pin.AuthToken)
+	user, err := getUserDetails(ctx, pin.AuthToken)
 	if err != nil {
 		http.Error(w, "Failed to get user", http.StatusInternalServerError)
 		return
@@ -931,7 +943,7 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Optionally require access to one of the configured Plex servers
 	if len(allowedServerIDs) > 0 {
-		hasAccess, err := userHasServerAccess(pin.AuthToken)
+		hasAccess, err := userHasServerAccess(ctx, pin.AuthToken)
 		if err != nil {
 			log.Printf("Server access check failed for user %s: %v", sanitizeForLog(user.Username, 64), err)
 			http.Error(w, "Failed to verify Plex server access", http.StatusBadGateway)
@@ -999,9 +1011,9 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, cbURL.String(), http.StatusFound)
 }
 
-func getUserDetails(token string) (*UserResponse, error) {
+func getUserDetails(ctx context.Context, token string) (*UserResponse, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", plexAPIBaseURL+"/user", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/user", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1044,12 +1056,27 @@ func parseServerIDs(val string) map[string]bool {
 	return ids
 }
 
+// loadServerIDs parses PLEX_SERVER_ID and returns the startup log line that
+// describes the result. A value that holds no IDs (unset, empty, " " or ",")
+// leaves the check off. It does not stop startup, so deployments without the
+// variable keep working, but a value that was set yet unusable gets its own
+// warning so the operator does not assume logins are restricted.
+func loadServerIDs(raw string) (map[string]bool, string) {
+	ids := parseServerIDs(raw)
+	switch {
+	case len(ids) > 0:
+		return ids, fmt.Sprintf("PLEX_SERVER_ID set: only users with access to %d configured Plex server(s) may log in", len(ids))
+	case strings.TrimSpace(raw) != "":
+		return ids, fmt.Sprintf("WARNING: PLEX_SERVER_ID is set to %q but contains no server IDs, so the check is OFF and ANY Plex account can log in. Set it to your server's machine identifier.", raw)
+	default:
+		return ids, "WARNING: PLEX_SERVER_ID is not set: ANY Plex account can log in. Set it to restrict logins to users of your server."
+	}
+}
+
 // plexResource is the subset of a plex.tv /resources entry we need.
 type plexResource struct {
-	Name             string `json:"name"`
 	ClientIdentifier string `json:"clientIdentifier"`
 	Provides         string `json:"provides"`
-	Owned            bool   `json:"owned"`
 }
 
 // maxResourcesBody caps the /resources response we will read.
@@ -1058,9 +1085,9 @@ const maxResourcesBody = 5 << 20
 // userHasServerAccess reports whether the user behind token can reach any
 // server listed in PLEX_SERVER_ID. plex.tv only returns servers the user owns
 // or that have been shared with them, so a match means access was granted.
-func userHasServerAccess(token string) (bool, error) {
+func userHasServerAccess(ctx context.Context, token string) (bool, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", plexAPIBaseURL+"/resources", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", plexAPIBaseURL+"/resources", nil)
 	if err != nil {
 		return false, err
 	}
