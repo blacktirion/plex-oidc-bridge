@@ -1,6 +1,9 @@
 # Plex OIDC Bridge
 
-A lightweight OIDC (OpenID Connect) Provider that uses Plex for authentication. Designed specifically to bridge Plex users into identity flows like **Cloudflare Access**, **Tailscale**, or any other OIDC-compatible client.
+A lightweight OIDC (OpenID Connect) Provider that uses Plex for authentication. Designed to bridge Plex users into identity flows like **Cloudflare Access**, **Pangolin**, **Tailscale**, or any other OIDC-compatible client.
+
+> [!IMPORTANT]
+> **New in this version — `CLIENT_IP_HEADER` (action may be required).** When `TRUST_PROXY_HEADERS=true`, the per-IP rate limiter now reads the client IP from a configurable header instead of a Cloudflare-specific one. It defaults to the rightmost `X-Forwarded-For` entry, which suits most reverse proxies (nginx, Traefik, Pangolin). **If you front this with Cloudflare, set `CLIENT_IP_HEADER=CF-Connecting-IP`.** Pointing it at a header your proxy does not overwrite lets clients spoof their IP and bypass rate limiting — see [Configuration Parameters](#configuration-parameters).
 
 ## IMPORTANT DISCLAIMERS
 1. This project is not affiliated with Plex, Inc. or Cloudflare, Inc. in any way. Use at your own risk. This software is provided "as is", without warranty of any kind.
@@ -110,7 +113,8 @@ Your OIDC endpoints are:
 | `PORT` | Env (Optional) | `8080` | The internal port the bridge listens on. |
 | `ENABLE_TEST_ENDPOINTS` | Env (Optional) | `false` | Set to `"true"` to enable the `/test` debugging endpoints. |
 | `ALLOWED_REDIRECT_URIS` | Env (Required) | *(none)* | Comma-separated whitelist of allowed `redirect_uri` values (must be `https`). If not set, authorization requests are rejected. |
-| `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, etc.). When enabled, rate limiting derives the client IP from `CF-Connecting-IP`, the rightmost `X-Forwarded-For` entry, or `X-Real-IP` (in that order) instead of the direct connection IP. Only enable this behind a proxy that sets these headers, or clients can spoof their IP. |
+| `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, Traefik, Pangolin, etc.). When enabled, rate limiting derives the client IP from the `CLIENT_IP_HEADER` instead of the direct connection IP. Only enable this behind a proxy that overwrites that header, or clients can spoof their IP. |
+| `CLIENT_IP_HEADER` | Env (Optional) | `X-Forwarded-For` | Header the trusted proxy sets to the real client IP (only used when `TRUST_PROXY_HEADERS=true`). Pick the one **your** proxy controls and overwrites on every request: `CF-Connecting-IP` for Cloudflare, `X-Real-IP` or the default `X-Forwarded-For` for nginx/Traefik/Pangolin. For `X-Forwarded-For` the **rightmost** entry (nearest hop) is used; other headers are taken as-is. If you name a header your proxy does not set, a client can forge it and evade the rate limiter. |
 | `SESSION_TTL_MINUTES` | Env (Optional) | `10` | TTL for Plex/OIDC session (PIN) state before it expires. |
 | `AUTH_CODE_TTL_MINUTES` | Env (Optional) | `10` | TTL for issued authorization codes before they expire. |
 | `OIDC_CLIENT_ID` | Env (Optional) | Generated | If set, forces the specific Client ID. If not set, one is generated and saved to `/app/config/clients.json`. |

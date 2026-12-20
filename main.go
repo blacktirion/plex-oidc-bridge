@@ -58,6 +58,7 @@ var (
 	rateLimitWindow   = time.Minute
 	rateLimiters      = make(map[string]*rateLimiter)
 	trustProxyHeaders bool
+	clientIPHeader    string
 )
 
 type OIDCSession struct {
@@ -134,8 +135,17 @@ func main() {
 
 	// 4. Trust proxy headers if explicitly enabled
 	trustProxyHeaders = strings.EqualFold(normalizeInputString(os.Getenv("TRUST_PROXY_HEADERS")), "true")
+	// CLIENT_IP_HEADER names the header the trusted proxy sets to the real
+	// client IP. The operator must pick the one their proxy actually controls:
+	// CF-Connecting-IP for Cloudflare, X-Real-IP or X-Forwarded-For for
+	// nginx/Traefik/Pangolin, etc. Defaults to X-Forwarded-For (rightmost
+	// entry). Only consulted when TRUST_PROXY_HEADERS=true.
+	clientIPHeader = normalizeInputString(os.Getenv("CLIENT_IP_HEADER"))
+	if clientIPHeader == "" {
+		clientIPHeader = "X-Forwarded-For"
+	}
 	if trustProxyHeaders {
-		log.Println("TRUST_PROXY_HEADERS enabled: respecting X-Forwarded-For and X-Real-IP")
+		log.Printf("TRUST_PROXY_HEADERS enabled: deriving client IP from the %q header", clientIPHeader)
 	}
 
 	// 5. Start cleanup ticker for expired sessions/codes
@@ -423,29 +433,8 @@ func allowRequest(endpoint string, r *http.Request) bool {
 
 func clientIP(r *http.Request) string {
 	if trustProxyHeaders {
-		// Cloudflare sets CF-Connecting-IP to the real client and overwrites
-		// any client-supplied value, so prefer it when present.
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
-			return cf
-		}
-		// Otherwise use the RIGHTMOST X-Forwarded-For entry: the trusted proxy
-		// appends the address it saw, so the last value is the nearest hop the
-		// proxy vouches for. A client can only prepend values on the left, so
-		// reading the leftmost entry would let an attacker spoof their IP and
-		// bypass the per-IP rate limiter.
-		xff := r.Header.Get("X-Forwarded-For")
-		if xff != "" {
-			parts := strings.Split(xff, ",")
-			candidate := strings.TrimSpace(parts[len(parts)-1])
-			if net.ParseIP(candidate) != nil {
-				return candidate
-			}
-		}
-		// X-Real-IP is set by the proxy (e.g. nginx) and overwrites any client
-		// value, so it is trustworthy when a single proxy is in front.
-		realIP := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-		if realIP != "" && net.ParseIP(realIP) != nil {
-			return realIP
+		if ip := proxyClientIP(r); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -453,6 +442,30 @@ func clientIP(r *http.Request) string {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// proxyClientIP reads the configured CLIENT_IP_HEADER. For a comma-separated
+// chain (X-Forwarded-For) it trusts the RIGHTMOST entry: the trusted proxy
+// appends the address it saw, so the last value is the nearest hop it vouches
+// for. A client can only prepend values on the left, so reading anything but
+// the rightmost would let an attacker spoof their IP and bypass the per-IP
+// rate limiter. Single-value headers (CF-Connecting-IP, X-Real-IP, ...) are
+// set by the proxy and used as-is. Returns "" if the header is absent or not
+// a valid IP, so the caller falls back to the direct connection address.
+func proxyClientIP(r *http.Request) string {
+	raw := r.Header.Get(clientIPHeader)
+	if raw == "" {
+		return ""
+	}
+	candidate := raw
+	if i := strings.LastIndex(raw, ","); i >= 0 {
+		candidate = raw[i+1:]
+	}
+	candidate = strings.TrimSpace(candidate)
+	if net.ParseIP(candidate) != nil {
+		return candidate
+	}
+	return ""
 }
 
 func sanitizeForLog(s string, max int) string {
