@@ -50,11 +50,14 @@ func TestLoadServerIDs(t *testing.T) {
 	if ids, msg := loadServerIDs("abc,def"); len(ids) != 2 || !strings.Contains(msg, "2 configured") {
 		t.Fatalf("valid: got %v, %q", ids, msg)
 	}
-	if ids, msg := loadServerIDs(""); len(ids) != 0 || !strings.Contains(msg, "not set") {
-		t.Fatalf("unset: got %v, %q", ids, msg)
+	// Blank (empty or whitespace) is treated as not set.
+	for _, v := range []string{"", " ", "\t"} {
+		if ids, msg := loadServerIDs(v); len(ids) != 0 || !strings.Contains(msg, "not set") {
+			t.Errorf("%q: got %v, %q", v, ids, msg)
+		}
 	}
 	// Set but unusable: check stays off (no startup failure), with its own warning.
-	for _, v := range []string{" ", ",", " , ,"} {
+	for _, v := range []string{",", " , ,"} {
 		if ids, msg := loadServerIDs(v); len(ids) != 0 || !strings.Contains(msg, "contains no server IDs") {
 			t.Errorf("%q: got %v, %q", v, ids, msg)
 		}
