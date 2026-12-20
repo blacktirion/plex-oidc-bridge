@@ -58,10 +58,11 @@ var (
 	rateLimitWindow   = time.Minute
 	rateLimiters      = make(map[string]*rateLimiter)
 	trustProxyHeaders bool
+	clientIPHeader    string
 )
 
 type OIDCSession struct {
-	PinID        string
+	PinID        int
 	State        string
 	Nonce        string
 	RedirectURI  string
@@ -134,8 +135,17 @@ func main() {
 
 	// 4. Trust proxy headers if explicitly enabled
 	trustProxyHeaders = strings.EqualFold(normalizeInputString(os.Getenv("TRUST_PROXY_HEADERS")), "true")
+	// CLIENT_IP_HEADER names the header the trusted proxy sets to the real
+	// client IP. The operator must pick the one their proxy actually controls:
+	// CF-Connecting-IP for Cloudflare, X-Real-IP or X-Forwarded-For for
+	// nginx/Traefik/Pangolin, etc. Defaults to X-Forwarded-For (rightmost
+	// entry). Only consulted when TRUST_PROXY_HEADERS=true.
+	clientIPHeader = normalizeInputString(os.Getenv("CLIENT_IP_HEADER"))
+	if clientIPHeader == "" {
+		clientIPHeader = "X-Forwarded-For"
+	}
 	if trustProxyHeaders {
-		log.Println("TRUST_PROXY_HEADERS enabled: respecting X-Forwarded-For and X-Real-IP")
+		log.Printf("TRUST_PROXY_HEADERS enabled: deriving client IP from the %q header", clientIPHeader)
 	}
 
 	// 5. Start cleanup ticker for expired sessions/codes
@@ -238,7 +248,7 @@ func initKeys(dir string) error {
 	// Generate new key
 	log.Printf("Generating new RSA keypair and saving to %s", keyPath)
 	var err error
-	rsaPrivateKey, err = rsa.GenerateKey(rand.Reader, 2048)
+	rsaPrivateKey, err = rsa.GenerateKey(rand.Reader, 3072)
 	if err != nil {
 		return err
 	}
@@ -423,19 +433,8 @@ func allowRequest(endpoint string, r *http.Request) bool {
 
 func clientIP(r *http.Request) string {
 	if trustProxyHeaders {
-		xff := r.Header.Get("X-Forwarded-For")
-		if xff != "" {
-			parts := strings.Split(xff, ",")
-			if len(parts) > 0 {
-				candidate := strings.TrimSpace(parts[0])
-				if net.ParseIP(candidate) != nil {
-					return candidate
-				}
-			}
-		}
-		realIP := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-		if realIP != "" && net.ParseIP(realIP) != nil {
-			return realIP
+		if ip := proxyClientIP(r); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -443,6 +442,30 @@ func clientIP(r *http.Request) string {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// proxyClientIP reads the configured CLIENT_IP_HEADER. For a comma-separated
+// chain (X-Forwarded-For) it trusts the RIGHTMOST entry: the trusted proxy
+// appends the address it saw, so the last value is the nearest hop it vouches
+// for. A client can only prepend values on the left, so reading anything but
+// the rightmost would let an attacker spoof their IP and bypass the per-IP
+// rate limiter. Single-value headers (CF-Connecting-IP, X-Real-IP, ...) are
+// set by the proxy and used as-is. Returns "" if the header is absent or not
+// a valid IP, so the caller falls back to the direct connection address.
+func proxyClientIP(r *http.Request) string {
+	raw := r.Header.Get(clientIPHeader)
+	if raw == "" {
+		return ""
+	}
+	candidate := raw
+	if i := strings.LastIndex(raw, ","); i >= 0 {
+		candidate = raw[i+1:]
+	}
+	candidate = strings.TrimSpace(candidate)
+	if net.ParseIP(candidate) != nil {
+		return candidate
+	}
+	return ""
 }
 
 func sanitizeForLog(s string, max int) string {
@@ -584,7 +607,7 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oidcSessions[sid] = &OIDCSession{
-		PinID:        fmt.Sprintf("%d", pin.ID),
+		PinID:        pin.ID,
 		State:        state,
 		Nonce:        nonce,
 		RedirectURI:  canonRedirect,
@@ -601,7 +624,7 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   strings.HasPrefix(baseURL, "https"),
+		Secure:   true, // PUBLIC_URL must be HTTPS in deployment; browsers also allow Secure cookies on http://localhost
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -730,6 +753,12 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleUserInfo(w http.ResponseWriter, r *http.Request) {
+	// Rate limit: each request triggers an RSA signature verification, so cap
+	// unauthenticated callers to avoid cheap CPU-exhaustion.
+	if !allowRequest("/userinfo", r) {
+		http.Error(w, "Too many requests", http.StatusTooManyRequests)
+		return
+	}
 	// Parse Bearer token
 	authHeader := r.Header.Get("Authorization")
 	parts := strings.Split(authHeader, " ")
@@ -848,7 +877,8 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Check Plex PIN
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/pins/%s", plexAPIBaseURL, oidcSession.PinID), nil)
+	// Host is the constant plex.tv API; the PIN ID is the integer Plex returned in /authorize.
+	req, err := http.NewRequest("GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
 	if err != nil {
 		http.Error(w, "Failed", http.StatusInternalServerError)
 		return
@@ -909,7 +939,12 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	delete(oidcSessions, sid)
 	sessionMutex.Unlock()
 
-	// 6. Redirect back to Cloudflare
+	// 6. Redirect back to Cloudflare. RedirectURI was checked against the
+	// ALLOWED_REDIRECT_URIS allowlist in /authorize; check again before redirecting.
+	if !isRedirectAllowed(oidcSession.RedirectURI) {
+		http.Error(w, "Unregistered redirect_uri", http.StatusBadRequest)
+		return
+	}
 	cbURL, err := url.Parse(oidcSession.RedirectURI)
 	if err != nil {
 		http.Error(w, "Invalid redirect", http.StatusBadRequest)
@@ -925,11 +960,13 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   strings.HasPrefix(getBaseURL(r), "https"),
+		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 
+	// Target is an allowlisted redirect_uri (checked above).
+	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 	http.Redirect(w, r, cbURL.String(), http.StatusFound)
 }
 
