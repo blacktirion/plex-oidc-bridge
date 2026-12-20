@@ -50,7 +50,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # The container starts as root only so the entrypoint can chown /app/config
 # (existing installs have root-owned files there); it then drops to PUID:PGID
 # with su-exec before starting the bridge. The bridge itself never runs as root.
-# nosemgrep: dockerfile.security.missing-user.missing-user
+# nosemgrep: dockerfile.security.missing-user-entrypoint.missing-user-entrypoint
 ENTRYPOINT ["docker-entrypoint.sh"]
 # nosemgrep: dockerfile.security.missing-user.missing-user
 CMD ["./plex-oidc-bridge"]
