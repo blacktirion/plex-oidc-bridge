@@ -149,7 +149,7 @@ If plex.tv cannot be reached during this check, the login fails rather than lett
 **Finding your server ID:** open `http://<your-server-ip>:32400/identity` and copy the `machineIdentifier` value. For other methods (Plex Web, `Preferences.xml`) and for checking that the setting took effect, see [Finding your Plex server ID](docs/finding-plex-server-id.md).
 
 ### Customizing the Plex sign-in screen
-When users sign in, Plex shows a consent screen that reads "**PlexOIDCBridge** would like to sign in to your Plex account". Users who don't know what an OIDC bridge is may find that confusing. Set `PLEX_PRODUCT` to a name they'll recognise, such as your server's name:
+When users sign in, Plex can show a consent screen that reads "**PlexOIDCBridge** would like to sign in to your Plex account". Users who don't know what an OIDC bridge is may find that confusing. Set `PLEX_PRODUCT` to a name they'll recognise, such as your server's name:
 
 ```yaml
 environment:
@@ -159,6 +159,9 @@ environment:
 The name also appears as the device name under **Authorized Devices** in each user's Plex account. The startup log confirms the name in use (`Plex app name : ...`).
 
 Only the app name can be changed. Plex's own text on that screen, including its red warning, is set by Plex.
+
+> [!NOTE]
+> **Plex doesn't show the name on every screen.** Plex decides what its sign-in pages display. A user who isn't signed in to Plex yet, or whose account Plex remembers, may only see a **Security Alert** ("Another device is attempting to sign in…") with sign-in buttons and no app name. Depending on the flow, the "*name* would like to sign in" prompt may appear after they authenticate, or not at all. To confirm the name is set, open [plex.tv/devices](https://plex.tv/devices) after signing in through the bridge: it is listed under **Authorized Devices** with your `PLEX_PRODUCT` name.
 
 ### Persistence
 The bridge stores generated keys and configuration in `/app/config`. You should mount this volume to persist your RSA signing keys and Client credentials.
