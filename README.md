@@ -115,11 +115,15 @@ Your OIDC endpoints are:
 | `AUTH_CODE_TTL_MINUTES` | Env (Optional) | `10` | TTL for issued authorization codes before they expire. |
 | `OIDC_CLIENT_ID` | Env (Optional) | Generated | If set, forces the specific Client ID. If not set, one is generated and saved to `/app/config/clients.json`. |
 | `OIDC_CLIENT_SECRET` | Env (Optional) | Generated | If set, forces the specific Client Secret. |
+| `PUID` / `PGID` | Env (Optional) | `1000` / `1000` | User and group the bridge runs as inside the container. On start, the entrypoint gives this user ownership of `/app/config`, then drops root privileges. Set these to match the owner you want for the mounted config folder (e.g. your Synology user). |
 
 ### Persistence
 The bridge stores generated keys and configuration in `/app/config`. You should mount this volume to persist your RSA signing keys and Client credentials.
 - `oidc.key`: The RSA private key for signing tokens.
 - `clients.json`: Stores the generated Client ID and Secret.
+
+### Container user
+The bridge no longer runs as root. The container starts as root only long enough to `chown` `/app/config` to `PUID:PGID` (so config folders created by older versions keep working), then runs the bridge as that user. If you run the container with your own `user:` setting, the entrypoint skips the `chown`, so make sure that user can write to the config folder.
 
 ### How Parameters Work
 - **`PUBLIC_URL`**: This tells the bridge how to construct its own URLs. If you are using a Cloudflare Tunnel or Reverse Proxy, set this to your public domain.

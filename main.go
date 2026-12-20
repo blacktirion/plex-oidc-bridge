@@ -61,7 +61,7 @@ var (
 )
 
 type OIDCSession struct {
-	PinID        string
+	PinID        int
 	State        string
 	Nonce        string
 	RedirectURI  string
@@ -238,7 +238,7 @@ func initKeys(dir string) error {
 	// Generate new key
 	log.Printf("Generating new RSA keypair and saving to %s", keyPath)
 	var err error
-	rsaPrivateKey, err = rsa.GenerateKey(rand.Reader, 2048)
+	rsaPrivateKey, err = rsa.GenerateKey(rand.Reader, 3072)
 	if err != nil {
 		return err
 	}
@@ -584,7 +584,7 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oidcSessions[sid] = &OIDCSession{
-		PinID:        fmt.Sprintf("%d", pin.ID),
+		PinID:        pin.ID,
 		State:        state,
 		Nonce:        nonce,
 		RedirectURI:  canonRedirect,
@@ -601,7 +601,7 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   strings.HasPrefix(baseURL, "https"),
+		Secure:   true, // PUBLIC_URL must be HTTPS in deployment; browsers also allow Secure cookies on http://localhost
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -848,7 +848,8 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Check Plex PIN
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/pins/%s", plexAPIBaseURL, oidcSession.PinID), nil)
+	// Host is the constant plex.tv API; the PIN ID is the integer Plex returned in /authorize.
+	req, err := http.NewRequest("GET", plexAPIBaseURL+"/pins/"+strconv.Itoa(oidcSession.PinID), nil)
 	if err != nil {
 		http.Error(w, "Failed", http.StatusInternalServerError)
 		return
@@ -909,7 +910,12 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 	delete(oidcSessions, sid)
 	sessionMutex.Unlock()
 
-	// 6. Redirect back to Cloudflare
+	// 6. Redirect back to Cloudflare. RedirectURI was checked against the
+	// ALLOWED_REDIRECT_URIS allowlist in /authorize; check again before redirecting.
+	if !isRedirectAllowed(oidcSession.RedirectURI) {
+		http.Error(w, "Unregistered redirect_uri", http.StatusBadRequest)
+		return
+	}
 	cbURL, err := url.Parse(oidcSession.RedirectURI)
 	if err != nil {
 		http.Error(w, "Invalid redirect", http.StatusBadRequest)
@@ -925,11 +931,13 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   strings.HasPrefix(getBaseURL(r), "https"),
+		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 
+	// Target is an allowlisted redirect_uri (checked above).
+	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 	http.Redirect(w, r, cbURL.String(), http.StatusFound)
 }
 
