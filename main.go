@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -17,6 +18,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,14 +41,17 @@ var plexAPIBaseURL = "https://plex.tv/api/v2"
 const plexCallbackBudget = 12 * time.Second
 
 const (
-	productName    = "PlexOIDCBridge"
-	productVersion = "0.0.1"
-	clientID       = "plex-oidc-bridge-docker"
-	maxStateSize   = 4096
-	maxNonceSize   = 4096
-	maxSessions    = 1000
-	maxAuthCodes   = 1000
-	rateLimitBurst = 10
+	defaultPlexProduct = "PlexOIDCBridge"
+	maxPlexProductLen  = 64
+	productVersion     = "0.0.1"
+	// legacyPlexClientID is the identifier every install sent before each one
+	// got its own; it is only used if the per-install ID cannot be loaded.
+	legacyPlexClientID = "plex-oidc-bridge-docker"
+	maxStateSize       = 4096
+	maxNonceSize       = 4096
+	maxSessions        = 1000
+	maxAuthCodes       = 1000
+	rateLimitBurst     = 10
 )
 
 type Config struct {
@@ -71,6 +77,11 @@ var (
 	// allowedServerIDs holds the Plex server machine identifiers a user must
 	// have access to (owned or shared). Empty means any Plex account may log in.
 	allowedServerIDs map[string]bool
+	// plexProduct is the app name Plex shows on its sign-in screen
+	// ("<plexProduct> would like to sign in to your Plex account").
+	plexProduct = defaultPlexProduct
+	// plexClientID identifies this install to plex.tv (X-Plex-Client-Identifier).
+	plexClientID = legacyPlexClientID
 )
 
 type OIDCSession struct {
@@ -134,6 +145,18 @@ func main() {
 	// 1. Initialize RSA Keys
 	if err := initKeys(configDir); err != nil {
 		log.Fatalf("Failed to initialize RSA keys: %v", err)
+	}
+
+	// 1b. Plex app name and per-install Plex client ID
+	var productMsg string
+	plexProduct, productMsg = loadPlexProduct(os.Getenv("PLEX_PRODUCT"))
+	if productMsg != "" {
+		log.Println(productMsg)
+	}
+	if id, err := initPlexClientID(configDir); err != nil {
+		log.Printf("WARNING: could not load or save the Plex client ID (%v); falling back to the shared legacy ID", err)
+	} else {
+		plexClientID = id
 	}
 
 	// 2. Initialize Client Config
@@ -218,6 +241,7 @@ func main() {
 	fmt.Printf("Token URL          : %s/token\n", globalBaseURL)
 	fmt.Printf("JWKS URL (Certs)   : %s/.well-known/jwks.json\n", globalBaseURL)
 	fmt.Printf("Discovery URL      : %s/.well-known/openid-configuration\n", globalBaseURL)
+	fmt.Printf("Plex app name      : %s\n", plexProduct)
 	fmt.Println("==================================================================")
 
 	srv := &http.Server{
@@ -238,6 +262,72 @@ func main() {
 // -----------------------------------------------------------------------------
 // Initialization & Config
 // -----------------------------------------------------------------------------
+
+// fragmentEscape escapes a value for the app.plex.tv sign-in link. Spaces become
+// %20 rather than "+", which a fragment parser may show literally.
+func fragmentEscape(v string) string {
+	return strings.ReplaceAll(url.QueryEscape(v), "+", "%20")
+}
+
+// setPlexHeaders adds the headers that identify this bridge to plex.tv.
+func setPlexHeaders(req *http.Request) {
+	req.Header.Set("X-Plex-Product", plexProduct)
+	req.Header.Set("X-Plex-Device-Name", plexProduct)
+	req.Header.Set("X-Plex-Version", productVersion)
+	req.Header.Set("X-Plex-Client-Identifier", plexClientID)
+}
+
+// loadPlexProduct validates PLEX_PRODUCT, the app name shown on Plex's sign-in
+// screen. Unset keeps the default. An unusable value (control characters such
+// as line breaks, or longer than maxPlexProductLen) falls back to the default
+// with a warning rather than stopping startup. The second return value is a
+// log line, or "" when there is nothing to report.
+func loadPlexProduct(raw string) (string, string) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return defaultPlexProduct, ""
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return defaultPlexProduct, fmt.Sprintf("WARNING: PLEX_PRODUCT contains control characters; using %q instead", defaultPlexProduct)
+		}
+	}
+	if n := len([]rune(name)); n > maxPlexProductLen {
+		return defaultPlexProduct, fmt.Sprintf("WARNING: PLEX_PRODUCT is %d characters (max %d); using %q instead", n, maxPlexProductLen, defaultPlexProduct)
+	}
+	return name, fmt.Sprintf("Plex sign-in screen will show the app name %q", name)
+}
+
+// plexClientIDPattern matches IDs this bridge generates.
+var plexClientIDPattern = regexp.MustCompile(`^plex-oidc-bridge-[0-9a-f]{32}$`)
+
+// initPlexClientID loads this install's Plex client identifier from
+// dir/plex_client_id, generating and saving a random one on first start.
+// Plex lists each client identifier as a separate device in a user's account,
+// so installs must not share one.
+func initPlexClientID(dir string) (string, error) {
+	path := filepath.Join(dir, "plex_client_id")
+	if b, err := os.ReadFile(path); err == nil {
+		id := strings.TrimSpace(string(b))
+		if plexClientIDPattern.MatchString(id) {
+			return id, nil
+		}
+		log.Printf("WARNING: %s does not contain a valid client ID; generating a new one", path)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	id := "plex-oidc-bridge-" + hex.EncodeToString(buf)
+	if err := os.WriteFile(path, []byte(id+"\n"), 0600); err != nil {
+		return "", err
+	}
+	log.Printf("Generated a new Plex client ID and saved it to %s", path)
+	return id, nil
+}
 
 func initKeys(dir string) error {
 	keyPath := fmt.Sprintf("%s/oidc.key", dir)
@@ -649,7 +739,7 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	forwardURL := url.QueryEscape(callbackURL)
 	plexAuthURL := fmt.Sprintf("https://app.plex.tv/auth#?clientID=%s&code=%s&forwardUrl=%s&context[device][product]=%s",
-		clientID, url.QueryEscape(pin.Code), forwardURL, url.QueryEscape(productName))
+		url.QueryEscape(plexClientID), url.QueryEscape(pin.Code), forwardURL, fragmentEscape(plexProduct))
 
 	http.Redirect(w, r, plexAuthURL, http.StatusFound)
 }
@@ -841,9 +931,7 @@ func createPlexPIN() (*PinResponse, error) {
 	}
 
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Plex-Product", productName)
-	req.Header.Set("X-Plex-Version", productVersion)
-	req.Header.Set("X-Plex-Client-Identifier", clientID)
+	setPlexHeaders(req)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -907,9 +995,7 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Plex-Product", productName)
-	req.Header.Set("X-Plex-Version", productVersion)
-	req.Header.Set("X-Plex-Client-Identifier", clientID)
+	setPlexHeaders(req)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1019,9 +1105,7 @@ func getUserDetails(ctx context.Context, token string) (*UserResponse, error) {
 	}
 
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Plex-Product", productName)
-	req.Header.Set("X-Plex-Version", productVersion)
-	req.Header.Set("X-Plex-Client-Identifier", clientID)
+	setPlexHeaders(req)
 	req.Header.Set("X-Plex-Token", token)
 
 	resp, err := client.Do(req)
@@ -1092,9 +1176,7 @@ func userHasServerAccess(ctx context.Context, token string) (bool, error) {
 		return false, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Plex-Product", productName)
-	req.Header.Set("X-Plex-Version", productVersion)
-	req.Header.Set("X-Plex-Client-Identifier", clientID)
+	setPlexHeaders(req)
 	req.Header.Set("X-Plex-Token", token)
 
 	resp, err := client.Do(req)

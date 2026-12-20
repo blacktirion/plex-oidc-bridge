@@ -5,6 +5,7 @@ A lightweight OIDC (OpenID Connect) Provider that uses Plex for authentication. 
 > [!IMPORTANT]
 > **New in this version**
 >
+> - **`PLEX_PRODUCT`: choose the name on Plex's sign-in screen.** Plex shows "*PlexOIDCBridge* would like to sign in to your Plex account" unless you set `PLEX_PRODUCT`, for example `PLEX_PRODUCT=My Plex Server`. Each install also now generates its own Plex client ID (saved as `config/plex_client_id`), so users will see the bridge as a new device in their Plex account the first time they sign in after updating. See [Customizing the Plex sign-in screen](#customizing-the-plex-sign-in-screen).
 > - **`PLEX_SERVER_ID`: limit logins to users of your Plex server (recommended).** By default, any Plex account can log in: the bridge proves who a user is, not that they use your server. Set `PLEX_SERVER_ID` to your server's machine identifier, or a comma-separated list of several, and only users who own or have shared access to one of those servers can log in. Everyone else gets `403`. Leaving it unset keeps the old behaviour, so existing setups keep working after an update. See [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server) and [Finding your Plex server ID](docs/finding-plex-server-id.md).
 > - **`CLIENT_IP_HEADER` (action may be required).** When `TRUST_PROXY_HEADERS=true`, the per-IP rate limiter now reads the client IP from a configurable header instead of a Cloudflare-specific one. It defaults to the rightmost `X-Forwarded-For` entry, which suits most reverse proxies (nginx, Traefik, Pangolin). **If you front this with Cloudflare, set `CLIENT_IP_HEADER=CF-Connecting-IP`.** Pointing it at a header your proxy does not overwrite lets clients spoof their IP and bypass rate limiting. See [Configuration Parameters](#configuration-parameters).
 
@@ -61,6 +62,7 @@ docker run -d \
   -e ALLOWED_REDIRECT_URIS="https://example.com/callback,https://another.com/redirect" \
   -e TRUST_PROXY_HEADERS="true" \
   -e PLEX_SERVER_ID="your-server-machine-identifier" \
+  -e PLEX_PRODUCT="My Plex" \
   -v ./config:/app/config \
   --name plex-bridge \
   plex-oidc-bridge
@@ -82,6 +84,7 @@ services:
       - ALLOWED_REDIRECT_URIS=https://example.com/callback,https://another.com/redirect
       - TRUST_PROXY_HEADERS=true
       - PLEX_SERVER_ID=your-server-machine-identifier
+      - PLEX_PRODUCT=My Plex
     restart: unless-stopped
 ```
 
@@ -121,6 +124,7 @@ Your OIDC endpoints are:
 | `TRUST_PROXY_HEADERS` | Env (Optional) | `false` | Set to `"true"` only if running behind a trusted reverse proxy (Cloudflare Tunnel, nginx, Traefik, Pangolin, etc.). When enabled, rate limiting derives the client IP from the `CLIENT_IP_HEADER` instead of the direct connection IP. Only enable this behind a proxy that overwrites that header, or clients can spoof their IP. |
 | `CLIENT_IP_HEADER` | Env (Optional) | `X-Forwarded-For` | Header the trusted proxy sets to the real client IP (only used when `TRUST_PROXY_HEADERS=true`). Pick the one **your** proxy controls and overwrites on every request: `CF-Connecting-IP` for Cloudflare, `X-Real-IP` or the default `X-Forwarded-For` for nginx/Traefik/Pangolin. For `X-Forwarded-For` the **rightmost** entry (nearest hop) is used; other headers are taken as-is. If you name a header your proxy does not set, a client can forge it and evade the rate limiter. |
 | `PLEX_SERVER_ID` | Env (Optional, recommended) | *(none)* | Comma-separated list of Plex server machine identifiers. When set, a user may only log in if they own **or** have been shared access to at least one of these servers; everyone else gets `403`. When unset, any Plex account can log in. See [Restricting logins to your Plex server](#restricting-logins-to-your-plex-server). |
+| `PLEX_PRODUCT` | Env (Optional) | `PlexOIDCBridge` | App name shown on Plex's sign-in screen ("*name* would like to sign in to your Plex account") and as the device name in users' Plex accounts. Up to 64 characters; a value with line breaks or other control characters is ignored with a warning. See [Customizing the Plex sign-in screen](#customizing-the-plex-sign-in-screen). |
 | `SESSION_TTL_MINUTES` | Env (Optional) | `10` | TTL for Plex/OIDC session (PIN) state before it expires. |
 | `AUTH_CODE_TTL_MINUTES` | Env (Optional) | `10` | TTL for issued authorization codes before they expire. |
 | `OIDC_CLIENT_ID` | Env (Optional) | Generated | If set, forces the specific Client ID. If not set, one is generated and saved to `/app/config/clients.json`. |
@@ -144,10 +148,26 @@ If plex.tv cannot be reached during this check, the login fails rather than lett
 
 **Finding your server ID:** open `http://<your-server-ip>:32400/identity` and copy the `machineIdentifier` value. For other methods (Plex Web, `Preferences.xml`) and for checking that the setting took effect, see [Finding your Plex server ID](docs/finding-plex-server-id.md).
 
+### Customizing the Plex sign-in screen
+When users sign in, Plex can show a consent screen that reads "**PlexOIDCBridge** would like to sign in to your Plex account". Users who don't know what an OIDC bridge is may find that confusing. Set `PLEX_PRODUCT` to a name they'll recognise, such as your server's name:
+
+```yaml
+environment:
+  - PLEX_PRODUCT=My Plex Server
+```
+
+The name also appears as the device name under **Authorized Devices** in each user's Plex account. The startup log confirms the name in use (`Plex app name : ...`).
+
+Only the app name can be changed. Plex's own text on that screen, including its red warning, is set by Plex.
+
+> [!NOTE]
+> **Plex doesn't show the name on every screen.** Plex decides what its sign-in pages display. A user who isn't signed in to Plex yet, or whose account Plex remembers, may only see a **Security Alert** ("Another device is attempting to sign in…") with sign-in buttons and no app name. Depending on the flow, the "*name* would like to sign in" prompt may appear after they authenticate, or not at all. To confirm the name is set, open [plex.tv/devices](https://plex.tv/devices) after signing in through the bridge: it is listed under **Authorized Devices** with your `PLEX_PRODUCT` name.
+
 ### Persistence
 The bridge stores generated keys and configuration in `/app/config`. You should mount this volume to persist your RSA signing keys and Client credentials.
 - `oidc.key`: The RSA private key for signing tokens.
 - `clients.json`: Stores the generated Client ID and Secret.
+- `plex_client_id`: This install's Plex client identifier, generated on first start. Plex lists each client identifier as a separate device in a user's account. Keep the file so users don't see a new device after every redeploy.
 
 ### Container user
 The bridge no longer runs as root. The container starts as root only long enough to `chown` `/app/config` to `PUID:PGID` (so config folders created by older versions keep working), then runs the bridge as that user. If you run the container with your own `user:` setting, the entrypoint skips the `chown`, so make sure that user can write to the config folder.
